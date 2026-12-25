@@ -1,5 +1,9 @@
 package com.itsyourap.rustone.telecom
 
+import android.content.Context
+import android.net.Uri
+import android.os.Bundle
+import android.telecom.TelecomManager
 import com.itsyourap.rustone.jio.JioProvisioningClient
 import org.pjsip.pjsua2.*
 import java.util.concurrent.atomic.AtomicBoolean
@@ -15,6 +19,7 @@ object SipCallBridge {
     private var callRecorder: AudioMediaRecorder? = null
     private var recordingCallMedia: AudioMedia? = null
     private var recordingMicConnected = false
+    private var appContext: Context? = null
     private var stateListener: ((State, String?) -> Unit)? = null
     private var backgroundStateListener: ((State, String?) -> Unit)? = null
     @Volatile private var lastState: State = State.ENDED
@@ -24,6 +29,7 @@ object SipCallBridge {
     private var pendingDestination: String? = null
     @Volatile private var muted = false
 
+    fun setApplicationContext(context: Context) { appContext = context.applicationContext }
     fun setStateListener(listener: (State, String?) -> Unit) { stateListener = listener }
     fun setBackgroundStateListener(listener: (State, String?) -> Unit) { backgroundStateListener = listener }
     fun currentState(): State = lastState
@@ -144,6 +150,23 @@ object SipCallBridge {
         }
     }
 
+    /** Ask Android Telecom (including Samsung Phone) to present its native incoming-call UI. */
+    private fun notifyTelecomIncoming() {
+        val context = appContext ?: return
+        val extras = Bundle().apply {
+            putParcelable(
+                TelecomManager.EXTRA_INCOMING_CALL_ADDRESS,
+                Uri.fromParts("tel", lineNumberE164.ifBlank { "Unknown" }, null)
+            )
+        }
+        runCatching {
+            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            telecom.addNewIncomingCall(RusTonePhoneAccount.handle(context), extras)
+        }.onFailure {
+            emitState(State.INCOMING, "Incoming SIP call. Open RusTone to answer.")
+        }
+    }
+
     /** Records both the remote call stream and the local microphone into a WAV file. */
     @Synchronized
     fun startRecording(filePath: String) {
@@ -232,6 +255,7 @@ object SipCallBridge {
 
         override fun onIncomingCall(prm: OnIncomingCallParam) {
             SipCallBridge.activeCall = JioCall(this, prm.callId)
+            SipCallBridge.notifyTelecomIncoming()
             SipCallBridge.emitState(State.INCOMING, null)
         }
     }
