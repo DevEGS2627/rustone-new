@@ -1,0 +1,212 @@
+package com.itsyourap.rustone.telecom
+
+import com.itsyourap.rustone.jio.JioProvisioningClient
+import org.pjsip.pjsua2.*
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** PJSUA2/JFC-pjproject bridge used directly by the RusTone dialer. */
+object SipCallBridge {
+    enum class State { REGISTERING, REGISTERED, INCOMING, RINGING, CONNECTED, FAILED, ENDED }
+
+    private val started = AtomicBoolean(false)
+    private val endpoint = Endpoint()
+    private var account: JioAccount? = null
+    private var activeCall: JioCall? = null
+    private var stateListener: ((State, String?) -> Unit)? = null
+    private var backgroundStateListener: ((State, String?) -> Unit)? = null
+    @Volatile private var lastState: State = State.ENDED
+    private var sipDomain = ""
+    private var publicIdentity = ""
+    private var lineNumberE164 = ""
+    private var pendingDestination: String? = null
+    @Volatile private var muted = false
+
+    fun setStateListener(listener: (State, String?) -> Unit) { stateListener = listener }
+    fun setBackgroundStateListener(listener: (State, String?) -> Unit) { backgroundStateListener = listener }
+    fun currentState(): State = lastState
+    private fun emitState(state: State, detail: String?) {
+        lastState = state
+        stateListener?.invoke(state, detail)
+        backgroundStateListener?.invoke(state, detail)
+    }
+
+    @Synchronized
+    fun start(credentials: JioProvisioningClient.SipCredentials) {
+        if (started.get()) return
+        System.loadLibrary("pjsua2")
+        endpoint.libCreate()
+        val epConfig = EpConfig()
+        epConfig.uaConfig.userAgent = "RusTone-JioAirFiber/1.0 Android"
+        epConfig.uaConfig.maxCalls = 4L
+        endpoint.libInit(epConfig)
+
+        val transport = TransportConfig()
+        transport.port = 0L
+        endpoint.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TLS, transport)
+
+        val cfg = AccountConfig()
+        sipDomain = credentials.homeDomain
+        val lineDigits = credentials.number.filter(Char::isDigit).let {
+            if (it.startsWith("91") && it.length == 12) it.drop(2) else it
+        }
+        lineNumberE164 = "+91$lineDigits"
+        publicIdentity = "sip:$lineNumberE164@${credentials.homeDomain}"
+        cfg.idUri = publicIdentity
+        cfg.regConfig.registrarUri = "sip:${credentials.homeDomain};transport=tls"
+        cfg.regConfig.timeoutSec = 3600L
+        cfg.sipConfig.proxies.add("sip:${credentials.router}:5068;transport=tls;lr")
+        cfg.sipConfig.contactParams = ";+sip.instance=\"<${credentials.instanceUuid}>\""
+        cfg.sipConfig.authCreds.add(
+            AuthCredInfo("Digest", credentials.realm, credentials.username, 0, credentials.password)
+        )
+        val accessNetwork = SipHeader()
+        accessNetwork.hName = "P-Access-Network-Info"
+        accessNetwork.hValue = "GPON;PSAPId=$lineNumberE164"
+        cfg.regConfig.headers.add(accessNetwork)
+
+        account = JioAccount().also { it.create(cfg, true) }
+        endpoint.libStart()
+        runCatching { endpoint.codecSetPriority("AMR-WB", 255) }
+        runCatching { endpoint.codecSetPriority("AMR/8000", 254) }
+        started.set(true)
+    }
+
+    fun startOutgoing(destination: String, onState: (State, String?) -> Unit) {
+        val acc = account ?: run { onState(State.FAILED, "Jio SIP account is not initialized."); return }
+        val digits = destination.filter { it.isDigit() || it == '+' }
+        if (digits.isBlank()) { onState(State.FAILED, "Enter a valid destination number."); return }
+        stateListener = onState
+        pendingDestination = digits
+        if (runCatching { acc.info.regIsActive }.getOrDefault(false)) placePendingCall(acc)
+        else onState(State.REGISTERING, "Waiting for Jio SIP registration")
+    }
+
+    @Synchronized
+    private fun placePendingCall(acc: Account) {
+        val number = pendingDestination ?: return
+        pendingDestination = null
+        val dial = when {
+            number.startsWith("0") -> number
+            number.startsWith("+91") -> "0" + number.removePrefix("+91")
+            number.startsWith("91") && number.length > 10 -> "0" + number.removePrefix("91")
+            else -> "0$number"
+        }
+        val target = "sip:$dial@$sipDomain?phone-context=$sipDomain&user=phone"
+        try {
+            val call = JioCall(acc, -1)
+            activeCall = call
+            val op = CallOpParam(true)
+            val access = SipHeader()
+            access.hName = "P-Access-Network-Info"
+            access.hValue = "GPON;PSAPId=$lineNumberE164"
+            op.txOption.headers.add(access)
+            val identity = SipHeader()
+            identity.hName = "P-Preferred-Identity"
+            identity.hValue = "<$publicIdentity>"
+            op.txOption.headers.add(identity)
+            call.makeCall(target, op)
+        } catch (e: Exception) {
+            SipCallBridge.activeCall = null
+            emitState(State.FAILED, e.message ?: "PJSIP could not start the call.")
+        }
+    }
+
+    fun answer(callId: String) { runCatching { activeCall?.answer(CallOpParam(true)) } }
+    fun reject(callId: String) { disconnect(callId) }
+    fun disconnect(callId: String) {
+        pendingDestination = null
+        val call = activeCall
+        if (call == null) emitState(State.ENDED, "Call cancelled")
+        else runCatching { call.hangup(CallOpParam(true)) }
+    }
+    fun hold(callId: String, hold: Boolean) {
+        runCatching { if (hold) activeCall?.setHold(CallOpParam(true)) else activeCall?.reinvite(CallOpParam(true)) }
+    }
+
+    /** Mute the microphone uplink without muting received call audio. */
+    fun setMuted(value: Boolean) {
+        muted = value
+        val call = activeCall ?: return
+        runCatching {
+            val info = call.info
+            for (i in info.media.indices) {
+                val media = info.media[i]
+                if (media.type == pjmedia_type.PJMEDIA_TYPE_AUDIO &&
+                    media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
+                    val audio = call.getAudioMedia(i)
+                    if (value) endpoint.audDevManager().captureDevMedia.stopTransmit(audio)
+                    else endpoint.audDevManager().captureDevMedia.startTransmit(audio)
+                }
+            }
+        }
+    }
+
+    /** Send keypad tones during an established call. */
+    fun sendDtmf(digit: String) {
+        if (digit.length != 1 || digit[0] !in "0123456789*#") return
+        runCatching { activeCall?.dialDtmf(digit) }
+    }
+
+    @Synchronized
+    fun stop() {
+        if (!started.get()) return
+        runCatching { endpoint.hangupAllCalls() }
+        runCatching { endpoint.libDestroy() }
+        activeCall = null
+        account = null
+        sipDomain = ""
+        publicIdentity = ""
+        lineNumberE164 = ""
+        pendingDestination = null
+        muted = false
+        started.set(false)
+    }
+
+    private class JioAccount : Account() {
+        override fun onRegState(prm: OnRegStateParam?) {
+            val current = runCatching { info }.getOrNull() ?: return
+            if (current.regIsActive) {
+                SipCallBridge.emitState(State.REGISTERED, current.regStatusText)
+                SipCallBridge.placePendingCall(this)
+            } else if ((prm?.code ?: 0) >= 300) {
+                SipCallBridge.emitState(State.FAILED, "SIP registration ${current.regStatus}: ${current.regStatusText}")
+            }
+        }
+
+        override fun onIncomingCall(prm: OnIncomingCallParam) {
+            SipCallBridge.activeCall = JioCall(this, prm.callId)
+            SipCallBridge.emitState(State.INCOMING, null)
+        }
+    }
+
+    private class JioCall(account: Account, callId: Int) : Call(account, callId) {
+        override fun onCallState(prm: OnCallStateParam?) {
+            val callInfo = runCatching { info }.getOrNull() ?: return
+            when (callInfo.state) {
+                pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED -> SipCallBridge.emitState(State.CONNECTED, null)
+                pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED -> {
+                    SipCallBridge.emitState(State.ENDED, null)
+                    SipCallBridge.activeCall = null
+                }
+                pjsip_inv_state.PJSIP_INV_STATE_EARLY -> SipCallBridge.emitState(State.RINGING, null)
+                else -> Unit
+            }
+        }
+
+        override fun onCallMediaState(prm: OnCallMediaStateParam?) {
+            val callInfo = runCatching { info }.getOrNull() ?: return
+            for (i in callInfo.media.indices) {
+                val media = callInfo.media[i]
+                if (media.type == pjmedia_type.PJMEDIA_TYPE_AUDIO &&
+                    (media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
+                     media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD)) {
+                    runCatching {
+                        val audio = getAudioMedia(i)
+                        if (!SipCallBridge.muted) SipCallBridge.endpoint.audDevManager().captureDevMedia.startTransmit(audio)
+                        audio.startTransmit(SipCallBridge.endpoint.audDevManager().playbackDevMedia)
+                    }.onFailure { SipCallBridge.emitState(State.FAILED, it.message) }
+                }
+            }
+        }
+    }
+}
