@@ -112,6 +112,7 @@ private fun RusToneScreen(context: Context) {
                 connectedAt = 0L
                 muted = false
                 speaker = false
+                recording = false
                 CallAudioRouter.reset(context)
             }
         }
