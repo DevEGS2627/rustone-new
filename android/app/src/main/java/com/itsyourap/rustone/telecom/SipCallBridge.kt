@@ -19,6 +19,10 @@ object SipCallBridge {
     private var callRecorder: AudioMediaRecorder? = null
     private var recordingCallMedia: AudioMedia? = null
     private var recordingMicConnected = false
+    private var microphoneMedia: AudioMedia? = null
+    private var microphoneConnected = false
+    private var playbackMedia: AudioMedia? = null
+    private var playbackConnected = false
     private var appContext: Context? = null
     private var stateListener: ((State, String?) -> Unit)? = null
     private var backgroundStateListener: ((State, String?) -> Unit)? = null
@@ -42,42 +46,53 @@ object SipCallBridge {
     @Synchronized
     fun start(credentials: JioProvisioningClient.SipCredentials) {
         if (started.get()) return
-        System.loadLibrary("pjsua2")
-        endpoint.libCreate()
-        val epConfig = EpConfig()
-        epConfig.uaConfig.userAgent = "RusTone-JioAirFiber/1.0 Android"
-        epConfig.uaConfig.maxCalls = 4L
-        endpoint.libInit(epConfig)
+        var endpointCreated = false
+        try {
+            System.loadLibrary("pjsua2")
+            endpoint.libCreate()
+            endpointCreated = true
+            val epConfig = EpConfig()
+            epConfig.uaConfig.userAgent = "RusTone-JioAirFiber/1.1 Android"
+            epConfig.uaConfig.maxCalls = 1L
+            endpoint.libInit(epConfig)
 
-        val transport = TransportConfig()
-        transport.port = 0L
-        endpoint.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TLS, transport)
+            val transport = TransportConfig()
+            transport.port = 0L
+            endpoint.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TLS, transport)
+            // PJSUA2 requires libStart before account creation and registration.
+            endpoint.libStart()
 
-        val cfg = AccountConfig()
-        sipDomain = credentials.homeDomain
-        val lineDigits = credentials.number.filter(Char::isDigit).let {
-            if (it.startsWith("91") && it.length == 12) it.drop(2) else it
+            val cfg = AccountConfig()
+            sipDomain = credentials.homeDomain
+            val lineDigits = credentials.number.filter(Char::isDigit).let {
+                if (it.startsWith("91") && it.length == 12) it.drop(2) else it
+            }
+            lineNumberE164 = "+91$lineDigits"
+            publicIdentity = "sip:$lineNumberE164@${credentials.homeDomain}"
+            cfg.idUri = publicIdentity
+            cfg.regConfig.registrarUri = "sip:${credentials.homeDomain};transport=tls"
+            cfg.regConfig.timeoutSec = 3600L
+            cfg.sipConfig.proxies.add("sip:${credentials.router}:5068;transport=tls;lr")
+            cfg.sipConfig.contactParams = ";+sip.instance=\\"<${credentials.instanceUuid}\\""
+            cfg.sipConfig.authCreds.add(
+                AuthCredInfo("Digest", credentials.realm, credentials.username, 0, credentials.password)
+            )
+            val accessNetwork = SipHeader()
+            accessNetwork.hName = "P-Access-Network-Info"
+            accessNetwork.hValue = "GPON;PSAPId=$lineNumberE164"
+            cfg.regConfig.headers.add(accessNetwork)
+
+            runCatching { endpoint.codecSetPriority("AMR-WB", 255) }
+            runCatching { endpoint.codecSetPriority("AMR/8000", 254) }
+            account = JioAccount().also { it.create(cfg, true) }
+            started.set(true)
+            emitState(State.REGISTERING, "Connecting to Jio voice service…")
+        } catch (e: Exception) {
+            account = null
+            if (endpointCreated) runCatching { endpoint.libDestroy() }
+            started.set(false)
+            throw e
         }
-        lineNumberE164 = "+91$lineDigits"
-        publicIdentity = "sip:$lineNumberE164@${credentials.homeDomain}"
-        cfg.idUri = publicIdentity
-        cfg.regConfig.registrarUri = "sip:${credentials.homeDomain};transport=tls"
-        cfg.regConfig.timeoutSec = 3600L
-        cfg.sipConfig.proxies.add("sip:${credentials.router}:5068;transport=tls;lr")
-        cfg.sipConfig.contactParams = ";+sip.instance=\"<${credentials.instanceUuid}>\""
-        cfg.sipConfig.authCreds.add(
-            AuthCredInfo("Digest", credentials.realm, credentials.username, 0, credentials.password)
-        )
-        val accessNetwork = SipHeader()
-        accessNetwork.hName = "P-Access-Network-Info"
-        accessNetwork.hValue = "GPON;PSAPId=$lineNumberE164"
-        cfg.regConfig.headers.add(accessNetwork)
-
-        account = JioAccount().also { it.create(cfg, true) }
-        endpoint.libStart()
-        runCatching { endpoint.codecSetPriority("AMR-WB", 255) }
-        runCatching { endpoint.codecSetPriority("AMR/8000", 254) }
-        started.set(true)
     }
 
     fun startOutgoing(destination: String, onState: (State, String?) -> Unit) {
@@ -133,22 +148,59 @@ object SipCallBridge {
         runCatching { if (hold) activeCall?.setHold(CallOpParam(true)) else activeCall?.reinvite(CallOpParam(true)) }
     }
 
-    /** Mute the microphone uplink without muting received call audio. */
+    /** Mute only the microphone uplink; keep the receive path untouched. */
+    @Synchronized
     fun setMuted(value: Boolean) {
         muted = value
-        val call = activeCall ?: return
+        val audio = microphoneMedia ?: return
         runCatching {
-            val info = call.info
-            for (i in info.media.indices) {
-                val media = info.media[i]
-                if (media.type == pjmedia_type.PJMEDIA_TYPE_AUDIO &&
-                    media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
-                    val audio = call.getAudioMedia(i)
-                    if (value) endpoint.audDevManager().captureDevMedia.stopTransmit(audio)
-                    else endpoint.audDevManager().captureDevMedia.startTransmit(audio)
-                }
+            val capture = endpoint.audDevManager().captureDevMedia
+            if (value && microphoneConnected) {
+                capture.stopTransmit(audio)
+                microphoneConnected = false
+            } else if (!value && !microphoneConnected) {
+                capture.startTransmit(audio)
+                microphoneConnected = true
             }
+        }.onFailure { emitState(State.CONNECTED, "Microphone routing error: ${it.message ?: "audio unavailable"}") }
+    }
+
+    @Synchronized
+    private fun connectCallAudio(audio: AudioMedia) {
+        appContext?.let { CallAudioRouter.beginCall(it) }
+        val capture = endpoint.audDevManager().captureDevMedia
+        val playback = endpoint.audDevManager().playbackDevMedia
+        if (microphoneMedia !== audio) {
+            microphoneMedia?.let { old -> if (microphoneConnected) runCatching { capture.stopTransmit(old) } }
+            microphoneMedia = audio
+            microphoneConnected = false
         }
+        if (!muted && !microphoneConnected) {
+            capture.startTransmit(audio)
+            microphoneConnected = true
+        }
+        if (playbackMedia !== audio) {
+            playbackMedia?.let { old -> if (playbackConnected) runCatching { old.stopTransmit(playback) } }
+            playbackMedia = audio
+            playbackConnected = false
+        }
+        if (!playbackConnected) {
+            audio.startTransmit(playback)
+            playbackConnected = true
+        }
+        connectRecordingSources(activeCall ?: return)
+    }
+
+    @Synchronized
+    private fun disconnectCallAudio() {
+        val capture = runCatching { endpoint.audDevManager().captureDevMedia }.getOrNull()
+        val playback = runCatching { endpoint.audDevManager().playbackDevMedia }.getOrNull()
+        microphoneMedia?.let { media -> if (microphoneConnected && capture != null) runCatching { capture.stopTransmit(media) } }
+        playbackMedia?.let { media -> if (playbackConnected && playback != null) runCatching { media.stopTransmit(playback) } }
+        microphoneMedia = null
+        microphoneConnected = false
+        playbackMedia = null
+        playbackConnected = false
     }
 
     /** Ask Android Telecom (including Samsung Phone) to present its native incoming-call UI. */
@@ -232,6 +284,8 @@ object SipCallBridge {
         if (!started.get()) return
         stopRecording()
         runCatching { endpoint.hangupAllCalls() }
+        disconnectCallAudio()
+        appContext?.let { runCatching { CallAudioRouter.reset(it) } }
         runCatching { endpoint.libDestroy() }
         activeCall = null
         account = null
@@ -269,7 +323,11 @@ object SipCallBridge {
                 pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED -> SipCallBridge.emitState(State.CONNECTED, null)
                 pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED -> {
                     SipCallBridge.stopRecording()
-                    SipCallBridge.emitState(State.ENDED, null)
+                    SipCallBridge.disconnectCallAudio()
+                    SipCallBridge.appContext?.let { CallAudioRouter.reset(it) }
+                    val reason = callInfo.lastReason?.takeIf { it.isNotBlank() }
+                    val detail = if (callInfo.lastStatusCode > 0) "Call ended (SIP ${callInfo.lastStatusCode}${reason?.let { ": $it" } ?: ""})" else "Call ended"
+                    SipCallBridge.emitState(State.ENDED, detail)
                     SipCallBridge.activeCall = null
                 }
                 pjsip_inv_state.PJSIP_INV_STATE_EARLY -> SipCallBridge.emitState(State.RINGING, null)
@@ -278,18 +336,15 @@ object SipCallBridge {
         }
 
         override fun onCallMediaState(prm: OnCallMediaStateParam?) {
-            SipCallBridge.connectRecordingSources(this)
             val callInfo = runCatching { info }.getOrNull() ?: return
             for (i in callInfo.media.indices) {
                 val media = callInfo.media[i]
                 if (media.type == pjmedia_type.PJMEDIA_TYPE_AUDIO &&
-                    (media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
-                     media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD)) {
-                    runCatching {
-                        val audio = getAudioMedia(i)
-                        if (!SipCallBridge.muted) SipCallBridge.endpoint.audDevManager().captureDevMedia.startTransmit(audio)
-                        audio.startTransmit(SipCallBridge.endpoint.audDevManager().playbackDevMedia)
-                    }.onFailure { SipCallBridge.emitState(State.FAILED, it.message) }
+                    media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
+                    runCatching { SipCallBridge.connectCallAudio(getAudioMedia(i)) }
+                        .onFailure {
+                            SipCallBridge.emitState(State.CONNECTED, "Audio setup failed: ${it.message ?: "check microphone permission"}")
+                        }
                 }
             }
         }
