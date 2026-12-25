@@ -96,9 +96,10 @@ object SipCallBridge {
         pendingDestination = null
         val dial = when {
             number.startsWith("0") -> number
-            number.startsWith("+91") -> "0" + number.removePrefix("+91")
-            number.startsWith("91") && number.length > 10 -> "0" + number.removePrefix("91")
-            else -> "0$number"
+            number.startsWith("+91") && number.removePrefix("+91").length == 10 -> "0" + number.removePrefix("+91")
+            number.startsWith("91") && number.length == 12 -> "0" + number.removePrefix("91")
+            number.length == 10 -> "0$number"
+            else -> number
         }
         val target = "sip:$dial@$sipDomain?phone-context=$sipDomain&user=phone"
         try {
