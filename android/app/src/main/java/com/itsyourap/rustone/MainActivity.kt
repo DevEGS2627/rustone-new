@@ -53,6 +53,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun RusToneScreen(context: Context) {
     val scope = rememberCoroutineScope()
+    val provisioner = remember { JioProvisioningClient(context) }
+    val secureStore = remember { SipCredentialsStore(context) }
+    var busy by remember { mutableStateOf(false) }
+    var line by remember { mutableStateOf<JioProvisioningClient.RouterLine?>(null) }
+    var challenge by remember { mutableStateOf<JioProvisioningClient.OtpChallenge?>(null) }
+    var credentials by remember { mutableStateOf(secureStore.load()) }
+    var otp by remember { mutableStateOf("") }
+    var number by remember { mutableStateOf("") }
     val contactPicker = androidx.activity.compose.rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -64,14 +72,6 @@ private fun RusToneScreen(context: Context) {
             }
         }
     }
-    val provisioner = remember { JioProvisioningClient(context) }
-    val secureStore = remember { SipCredentialsStore(context) }
-    var busy by remember { mutableStateOf(false) }
-    var line by remember { mutableStateOf<JioProvisioningClient.RouterLine?>(null) }
-    var challenge by remember { mutableStateOf<JioProvisioningClient.OtpChallenge?>(null) }
-    var credentials by remember { mutableStateOf(secureStore.load()) }
-    var otp by remember { mutableStateOf("") }
-    var number by remember { mutableStateOf("") }
     var page by remember { mutableStateOf("Dialer") }
     var status by remember { mutableStateOf(if (credentials != null) "Saved SIP setup found. Connect to your JioAirFiber Wi-Fi to refresh it." else "Connect to your JioAirFiber Wi-Fi and complete setup to start calling.") }
     var callState by remember { mutableStateOf(SipCallBridge.State.ENDED) }
