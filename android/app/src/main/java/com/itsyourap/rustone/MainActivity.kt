@@ -120,27 +120,20 @@ private fun RusToneScreen(context: Context) {
 
     LaunchedEffect(Unit) {
         callState = SipCallBridge.currentState()
-        if (callState == SipCallBridge.State.INCOMING) { showCall = true; callNumber = "Incoming Jio fixed-line call" }
+        if (callState == SipCallBridge.State.INCOMING) {
+            showCall = true
+            callNumber = "Incoming Jio fixed-line call"
+        }
+        SipCallBridge.setStateListener { state, detail -> updateCallState(state, detail) }
         if (credentials != null) {
             try {
-                SipCallBridge.setStateListener { state, detail -> updateCallState(state, detail) }
-                context.startForegroundService(Intent(context, com.itsyourap.rustone.telecom.SipRegistrationService::class.java))
-            }
-            catch (e: Exception) { status = "SIP startup failed: ${e.message ?: e.javaClass.simpleName}" }
-            busy = true
-            status = "Refreshing saved Jio voice credentials…"
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    val discovered = provisioner.discoverLine()
-                    discovered to provisioner.checkExistingPairing(discovered)
-                }
-                line = result.first
-                secureStore.save(result.second)
-                credentials = result.second
-                status = "Jio voice setup refreshed successfully."
+                context.startForegroundService(
+                    Intent(context, com.itsyourap.rustone.telecom.SipRegistrationService::class.java)
+                )
+                status = "Saved Jio credentials found. Connecting to voice service…"
             } catch (e: Exception) {
-                status = "Could not refresh automatically: ${e.message ?: "connect to JioAirFiber Wi-Fi"}. Saved credentials remain available."
-            } finally { busy = false }
+                status = "Voice service could not start: ${e.message ?: e.javaClass.simpleName}"
+            }
         }
     }
 
@@ -156,7 +149,7 @@ private fun RusToneScreen(context: Context) {
         busy = true
         status = progress
         scope.launch {
-            status = try { withContext(Dispatchers.IO) { task() } }
+            status = try { task() }
             catch (e: Exception) { "Error: ${e.message ?: e.javaClass.simpleName}" }
             busy = false
         }
@@ -339,7 +332,7 @@ private fun RusToneScreen(context: Context) {
                             Text(line?.let { "Voice number: ${it.number}\nRouter: ${it.host}\nModel: ${it.routerMode}" } ?: "Discover the voice line while connected to your JioAirFiber Wi-Fi.")
                             Button(enabled = !busy, onClick = {
                                 runTask("Discovering JioAirFiber router…") {
-                                    val found = provisioner.discoverLine()
+                                    val found = withContext(Dispatchers.IO) { provisioner.discoverLine() }
                                     line = found
                                     "Voice line found: ${found.number}. Check authorization or request the one-time OTP."
                                 }
@@ -347,15 +340,17 @@ private fun RusToneScreen(context: Context) {
                             OutlinedButton(enabled = !busy && line != null, onClick = {
                                 val current = line ?: return@OutlinedButton
                                 runTask("Checking existing Jio authorization…") {
-                                    val found = provisioner.checkExistingPairing(current)
-                                    secureStore.save(found); credentials = found
-                                    "Authorization confirmed. Encrypted SIP credentials saved."
+                                    val found = withContext(Dispatchers.IO) { provisioner.checkExistingPairing(current) }
+                                    secureStore.save(found)
+                                    credentials = found
+                                    context.startForegroundService(Intent(context, com.itsyourap.rustone.telecom.SipRegistrationService::class.java))
+                                    "Authorization confirmed. Encrypted SIP credentials saved; voice service is starting."
                                 }
                             }, modifier = Modifier.fillMaxWidth()) { Text("Check existing authorization") }
                             Button(enabled = !busy && line != null, onClick = {
                                 val current = line ?: return@Button
                                 runTask("Requesting OTP from Jio router…") {
-                                    challenge = provisioner.beginPermanentPairing(current.host)
+                                    challenge = withContext(Dispatchers.IO) { provisioner.beginPermanentPairing(current.host) }
                                     "OTP request sent${challenge?.maskedDestination?.let { " to $it" }.orEmpty()}."
                                 }
                             }, modifier = Modifier.fillMaxWidth()) { Text("Send one-time OTP") }
@@ -366,12 +361,17 @@ private fun RusToneScreen(context: Context) {
                                     val current = line ?: return@Button
                                     val code = otp
                                     runTask("Verifying OTP and saving SIP credentials…") {
-                                        provisioner.verifyPermanentPairing(session, code)
-                                        val fresh = provisioner.fetchPermanentCredentials(current)
-                                        secureStore.save(fresh); credentials = fresh; challenge = null; otp = ""
+                                        val fresh = withContext(Dispatchers.IO) {
+                                            provisioner.verifyPermanentPairing(session, code)
+                                            provisioner.fetchPermanentCredentials(current)
+                                        }
+                                        secureStore.save(fresh)
+                                        credentials = fresh
+                                        challenge = null
+                                        otp = ""
                                         SipCallBridge.setStateListener { state, detail -> updateCallState(state, detail) }
-                                        SipCallBridge.start(fresh)
-                                        "Pairing complete. SIP is starting and credentials are encrypted on this phone."
+                                        context.startForegroundService(Intent(context, com.itsyourap.rustone.telecom.SipRegistrationService::class.java))
+                                        "Pairing complete. Encrypted credentials saved; voice service is starting."
                                     }
                                 }, modifier = Modifier.fillMaxWidth()) { Text("Verify OTP and finish setup") }
                             }
@@ -386,9 +386,14 @@ private fun RusToneScreen(context: Context) {
                                 OutlinedButton(enabled = !busy && line != null, onClick = {
                                     val current = line ?: return@OutlinedButton
                                     runTask("Refreshing credentials…") {
-                                        val fresh = provisioner.fetchPermanentCredentials(current)
-                                        secureStore.save(fresh); credentials = fresh
-                                        "SIP credentials refreshed."
+                                        val fresh = withContext(Dispatchers.IO) { provisioner.fetchPermanentCredentials(current) }
+                                        secureStore.save(fresh)
+                                        credentials = fresh
+                                        withContext(Dispatchers.IO) {
+                                            SipCallBridge.stop()
+                                            SipCallBridge.start(fresh)
+                                        }
+                                        "SIP credentials refreshed and voice service restarted."
                                     }
                                 }, modifier = Modifier.fillMaxWidth()) { Text("Refresh credentials") }
                                 TextButton(onClick = { secureStore.clear(); credentials = null; status = "Saved credentials cleared." }) { Text("Forget saved SIP credentials") }
