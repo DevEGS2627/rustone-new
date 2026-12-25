@@ -70,7 +70,7 @@ jobs:
           make install
           echo "AMR_PREFIX=$PREFIX" >> "$GITHUB_ENV"
       - name: Build JFC-pjproject 2.17 and PJSUA2 JNI for arm64
-        run: scripts/build-jfc-pjproject-android.sh
+        run: bash scripts/build-jfc-pjproject-android.sh
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
