@@ -11,8 +11,8 @@ android {
         applicationId = "com.itsyourap.rustone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.3.0-airfiber-dialer"
+        versionCode = 4
+        versionName = "1.4.0-airfiber-stability"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
