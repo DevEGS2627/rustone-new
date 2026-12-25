@@ -12,6 +12,9 @@ object SipCallBridge {
     private val endpoint = Endpoint()
     private var account: JioAccount? = null
     private var activeCall: JioCall? = null
+    private var callRecorder: AudioMediaRecorder? = null
+    private var recordingCallMedia: AudioMedia? = null
+    private var recordingMicConnected = false
     private var stateListener: ((State, String?) -> Unit)? = null
     private var backgroundStateListener: ((State, String?) -> Unit)? = null
     @Volatile private var lastState: State = State.ENDED
@@ -141,6 +144,59 @@ object SipCallBridge {
         }
     }
 
+    /** Records both the remote call stream and the local microphone into a WAV file. */
+    @Synchronized
+    fun startRecording(filePath: String) {
+        check(activeCall != null) { "There is no active call to record." }
+        check(callRecorder == null) { "Call recording is already active." }
+        val recorder = AudioMediaRecorder()
+        recorder.createRecorder(filePath)
+        callRecorder = recorder
+        connectRecordingSources(activeCall!!)
+    }
+
+    @Synchronized
+    fun stopRecording() {
+        val recorder = callRecorder ?: return
+        runCatching {
+            recordingCallMedia?.stopTransmit(recorder)
+        }
+        runCatching {
+            if (recordingMicConnected) endpoint.audDevManager().captureDevMedia.stopTransmit(recorder)
+        }
+        recordingCallMedia = null
+        recordingMicConnected = false
+        callRecorder = null
+        runCatching { recorder.delete() }
+    }
+
+    @Synchronized
+    private fun connectRecordingSources(call: JioCall) {
+        val recorder = callRecorder ?: return
+        runCatching {
+            if (!recordingMicConnected) {
+                endpoint.audDevManager().captureDevMedia.startTransmit(recorder)
+                recordingMicConnected = true
+            }
+            val info = call.info
+            for (i in info.media.indices) {
+                val media = info.media[i]
+                if (media.type == pjmedia_type.PJMEDIA_TYPE_AUDIO &&
+                    media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
+                    val audio = call.getAudioMedia(i)
+                    if (recordingCallMedia == null) {
+                        audio.startTransmit(recorder)
+                        recordingCallMedia = audio
+                    }
+                    break
+                }
+            }
+        }.onFailure {
+            emitState(State.CONNECTED, "Recording error: ${it.message ?: "could not attach audio"}")
+            stopRecording()
+        }
+    }
+
     /** Send keypad tones during an established call. */
     fun sendDtmf(digit: String) {
         if (digit.length != 1 || digit[0] !in "0123456789*#") return
@@ -150,6 +206,7 @@ object SipCallBridge {
     @Synchronized
     fun stop() {
         if (!started.get()) return
+        stopRecording()
         runCatching { endpoint.hangupAllCalls() }
         runCatching { endpoint.libDestroy() }
         activeCall = null
@@ -185,6 +242,7 @@ object SipCallBridge {
             when (callInfo.state) {
                 pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED -> SipCallBridge.emitState(State.CONNECTED, null)
                 pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED -> {
+                    SipCallBridge.stopRecording()
                     SipCallBridge.emitState(State.ENDED, null)
                     SipCallBridge.activeCall = null
                 }
@@ -194,6 +252,7 @@ object SipCallBridge {
         }
 
         override fun onCallMediaState(prm: OnCallMediaStateParam?) {
+            SipCallBridge.connectRecordingSources(this)
             val callInfo = runCatching { info }.getOrNull() ?: return
             for (i in callInfo.media.indices) {
                 val media = callInfo.media[i]
