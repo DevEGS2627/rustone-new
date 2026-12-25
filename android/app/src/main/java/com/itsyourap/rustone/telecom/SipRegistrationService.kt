@@ -18,6 +18,8 @@ import com.itsyourap.rustone.jio.SipCredentialsStore
 class SipRegistrationService : Service() {
     override fun onCreate() {
         super.onCreate()
+        SipCallBridge.setApplicationContext(this)
+        runCatching { RusTonePhoneAccount.register(this) }
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(
