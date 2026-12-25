@@ -1,6 +1,9 @@
 package com.itsyourap.rustone.telecom
 
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import com.itsyourap.rustone.jio.SipCredentialsStore
 import android.telecom.Connection
 import android.telecom.ConnectionRequest
 import android.telecom.ConnectionService
@@ -16,23 +19,39 @@ class RusToneConnectionService : ConnectionService() {
         val address = request.address?.schemeSpecificPart.orEmpty()
         val connection = RusToneConnection(address)
         connection.setAddress(request.address ?: Uri.fromParts("tel", address, null), TelecomManager.PRESENTATION_ALLOWED)
-        connection.setCallerDisplayName("RusTone SIP", TelecomManager.PRESENTATION_ALLOWED)
+        connection.setCallerDisplayName("Jio AirFiber", TelecomManager.PRESENTATION_ALLOWED)
         connection.setAudioModeIsVoip(true)
         connection.setConnectionCapabilities(Connection.CAPABILITY_SUPPORT_HOLD or Connection.CAPABILITY_HOLD)
         connection.setInitializing()
-        SipCallBridge.startOutgoing(address) { state, error ->
-            when (state) {
-                SipCallBridge.State.RINGING -> connection.setDialing()
-                SipCallBridge.State.CONNECTED -> connection.setActive()
-                SipCallBridge.State.FAILED -> connection.setDisconnected(
-                    DisconnectCause(DisconnectCause.ERROR, error ?: "SIP call failed")
-                )
-                SipCallBridge.State.ENDED -> connection.setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
-                SipCallBridge.State.REGISTERING -> Unit
-                SipCallBridge.State.REGISTERED -> Unit
-                SipCallBridge.State.INCOMING -> Unit
-            }
+        val credentials = SipCredentialsStore(applicationContext).load()
+        if (credentials == null) {
+            connection.setDisconnected(DisconnectCause(DisconnectCause.ERROR, "Complete Jio voice setup in RusTone first."))
+            return connection
         }
+        Thread {
+            try {
+                SipCallBridge.setApplicationContext(applicationContext)
+                SipCallBridge.start(credentials)
+                SipCallBridge.startOutgoing(address) { state, error ->
+                    Handler(Looper.getMainLooper()).post {
+                        when (state) {
+                            SipCallBridge.State.RINGING -> connection.setDialing()
+                            SipCallBridge.State.CONNECTED -> connection.setActive()
+                            SipCallBridge.State.FAILED -> connection.setDisconnected(
+                                DisconnectCause(DisconnectCause.ERROR, error ?: "SIP call failed")
+                            )
+                            SipCallBridge.State.ENDED -> connection.setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
+                            SipCallBridge.State.REGISTERING, SipCallBridge.State.REGISTERED -> Unit
+                            SipCallBridge.State.INCOMING -> Unit
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Handler(Looper.getMainLooper()).post {
+                    connection.setDisconnected(DisconnectCause(DisconnectCause.ERROR, e.message ?: "Could not start SIP service"))
+                }
+            }
+        }.start()
         return connection
     }
 
