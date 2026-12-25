@@ -326,6 +326,16 @@ private fun RusToneScreen(context: Context) {
                         else -> {
                             Text("JIOAIRFIBER SETUP", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
                             Text("Router: JIDU6811 · Firmware R3.2.6", style = MaterialTheme.typography.titleMedium)
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(TelecomManager.ACTION_CHANGE_PHONE_ACCOUNTS))
+                                    }.onFailure {
+                                        status = "Open Samsung Phone settings and enable RusTone under Calling accounts."
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Enable RusTone in Samsung Phone") }
                             Text(line?.let { "Voice number: ${it.number}\nRouter: ${it.host}\nModel: ${it.routerMode}" } ?: "Discover the voice line while connected to your JioAirFiber Wi-Fi.")
                             Button(enabled = !busy, onClick = {
                                 runTask("Discovering JioAirFiber router…") {
