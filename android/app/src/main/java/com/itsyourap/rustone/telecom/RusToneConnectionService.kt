@@ -65,12 +65,11 @@ class RusToneConnectionService : ConnectionService() {
         connection.setCallerDisplayName("RusTone SIP", TelecomManager.PRESENTATION_ALLOWED)
         connection.setAudioModeIsVoip(true)
         connection.setRinging()
-        // Incoming SIP INVITE -> Telecom.addNewIncomingCall() must be wired by the native engine.
         return connection
     }
 
     private class RusToneConnection(private val destination: String) : Connection() {
-        override fun onAnswer() { SipCallBridge.answer(destination) }
+        override fun onAnswer() { SipCallBridge.answer(destination); setActive() }
         override fun onReject() { SipCallBridge.reject(destination); setDisconnected(DisconnectCause(DisconnectCause.REJECTED)); destroy() }
         override fun onDisconnect() { SipCallBridge.disconnect(destination); setDisconnected(DisconnectCause(DisconnectCause.LOCAL)); destroy() }
         override fun onHold() { SipCallBridge.hold(destination, true); setOnHold() }
