@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.ContactsContract
+import androidx.activity.result.contract.ActivityResultContracts
 import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
@@ -26,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import com.itsyourap.rustone.jio.JioProvisioningClient
 import com.itsyourap.rustone.jio.SipCredentialsStore
 import com.itsyourap.rustone.telecom.SipCallBridge
+import com.itsyourap.rustone.telecom.CallAudioRouter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -34,7 +37,7 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        runCatching { getSystemService(TelecomManager::class.java).unregisterPhoneAccount(com.itsyourap.rustone.telecom.RusTonePhoneAccount.handle(this)) }
+        runCatching { com.itsyourap.rustone.telecom.RusTonePhoneAccount.register(this) }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 41)
         }
@@ -50,6 +53,17 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun RusToneScreen(context: Context) {
     val scope = rememberCoroutineScope()
+    val contactPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            result.data?.data?.let { uri ->
+                readPickedPhoneNumber(context, uri)?.let { picked ->
+                    number = picked.filter { it.isDigit() || it == '+' }
+                }
+            }
+        }
+    }
     val provisioner = remember { JioProvisioningClient(context) }
     val secureStore = remember { SipCredentialsStore(context) }
     var busy by remember { mutableStateOf(false) }
@@ -85,16 +99,13 @@ private fun RusToneScreen(context: Context) {
             if (state == SipCallBridge.State.INCOMING) { showCall = true; callNumber = "Incoming Jio fixed-line call" }
             if (state == SipCallBridge.State.CONNECTED && connectedAt == 0L) {
                 connectedAt = System.currentTimeMillis()
-                (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).apply { mode = AudioManager.MODE_IN_COMMUNICATION; isSpeakerphoneOn = speaker }
+                CallAudioRouter.setSpeaker(context, speaker)
             }
             if (state == SipCallBridge.State.ENDED || state == SipCallBridge.State.FAILED) {
                 connectedAt = 0L
                 muted = false
                 speaker = false
-                (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).apply {
-                    isSpeakerphoneOn = false
-                    mode = AudioManager.MODE_NORMAL
-                }
+                CallAudioRouter.reset(context)
             }
         }
     }
@@ -187,9 +198,7 @@ private fun RusToneScreen(context: Context) {
                     },
                     onSpeaker = {
                         speaker = !speaker
-                        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                        audio.mode = AudioManager.MODE_IN_COMMUNICATION
-                        audio.isSpeakerphoneOn = speaker
+                        CallAudioRouter.setSpeaker(context, speaker)
                     },
                     onKey = { digit -> SipCallBridge.sendDtmf(digit) },
                     onAnswer = { scope.launch { withContext(Dispatchers.IO) { SipCallBridge.answer("incoming") } } },
@@ -224,6 +233,9 @@ private fun RusToneScreen(context: Context) {
                                 Column(Modifier.fillMaxWidth().padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text("JIO FIXED LINE", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
                                     Text(if (number.isBlank()) "Enter a number" else number, fontSize = 27.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                                    OutlinedButton(onClick = {
+                                        contactPicker.launch(Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI))
+                                    }, modifier = Modifier.fillMaxWidth()) { Text("Choose from Samsung / phone contacts") }
                                     HorizontalDivider()
                                     val keys = listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"), listOf("*", "0", "#"))
                                     keys.forEach { row ->
