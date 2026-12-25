@@ -151,12 +151,12 @@ object SipCallBridge {
     }
 
     /** Ask Android Telecom (including Samsung Phone) to present its native incoming-call UI. */
-    private fun notifyTelecomIncoming() {
+    private fun notifyTelecomIncoming(remoteUri: String?) {
         val context = appContext ?: return
         val extras = Bundle().apply {
             putParcelable(
                 TelecomManager.EXTRA_INCOMING_CALL_ADDRESS,
-                Uri.fromParts("tel", lineNumberE164.ifBlank { "Unknown" }, null)
+                remoteUri?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) } ?: Uri.fromParts("tel", "Unknown", null)
             )
         }
         runCatching {
@@ -254,8 +254,9 @@ object SipCallBridge {
         }
 
         override fun onIncomingCall(prm: OnIncomingCallParam) {
-            SipCallBridge.activeCall = JioCall(this, prm.callId)
-            SipCallBridge.notifyTelecomIncoming()
+            val incoming = JioCall(this, prm.callId)
+            SipCallBridge.activeCall = incoming
+            SipCallBridge.notifyTelecomIncoming(runCatching { incoming.info.remoteUri }.getOrNull())
             SipCallBridge.emitState(State.INCOMING, null)
         }
     }
