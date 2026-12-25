@@ -10,6 +10,11 @@ import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Environment
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import android.telecom.TelecomManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -80,6 +85,8 @@ private fun RusToneScreen(context: Context) {
     var showCall by remember { mutableStateOf(false) }
     var muted by remember { mutableStateOf(false) }
     var speaker by remember { mutableStateOf(false) }
+    var recording by remember { mutableStateOf(false) }
+    var showRecordConsent by remember { mutableStateOf(false) }
     var connectedAt by remember { mutableLongStateOf(0L) }
     var elapsed by remember { mutableLongStateOf(0L) }
     var recents by remember { mutableStateOf(listOf<String>()) }
@@ -192,6 +199,16 @@ private fun RusToneScreen(context: Context) {
                     elapsed = elapsed,
                     muted = muted,
                     speaker = speaker,
+                    recording = recording,
+                    onRecord = {
+                        if (recording) {
+                            SipCallBridge.stopRecording()
+                            recording = false
+                            status = "Call recording saved in RusTone app storage."
+                        } else {
+                            showRecordConsent = true
+                        }
+                    },
                     onMute = {
                         muted = !muted
                         SipCallBridge.setMuted(muted)
@@ -208,6 +225,28 @@ private fun RusToneScreen(context: Context) {
                     },
                     onClose = { showCall = false }
                 )
+                if (showRecordConsent) {
+                    AlertDialog(
+                        onDismissRequest = { showRecordConsent = false },
+                        title = { Text("Record this call?") },
+                        text = { Text("Recording captures both sides of the SIP call. Start only after informing the other participant and obtaining any consent required by local law. The WAV file will be stored in RusTone app storage.") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                showRecordConsent = false
+                                try {
+                                    val folder = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir, "RusTone")
+                                    if (!folder.exists() && !folder.mkdirs()) error("Could not create recording folder")
+                                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                                    SipCallBridge.startRecording(File(folder, "RusTone-$stamp.wav").absolutePath)
+                                    recording = true
+                                } catch (e: Exception) {
+                                    status = "Recording could not start: ${e.message ?: e.javaClass.simpleName}"
+                                }
+                            }) { Text("Start recording") }
+                        },
+                        dismissButton = { TextButton(onClick = { showRecordConsent = false }) { Text("Cancel") } }
+                    )
+                }
             } else {
                 Column(
                     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 18.dp),
@@ -361,6 +400,8 @@ private fun CallScreen(
     elapsed: Long,
     muted: Boolean,
     speaker: Boolean,
+    recording: Boolean,
+    onRecord: () -> Unit,
     onMute: () -> Unit,
     onSpeaker: () -> Unit,
     onKey: (String) -> Unit,
@@ -397,6 +438,12 @@ private fun CallScreen(
                 CallAction("Mute", if (muted) "ON" else "OFF", muted, onMute)
                 CallAction("Speaker", if (speaker) "ON" else "OFF", speaker, onSpeaker)
                 CallAction("Keypad", "123", false) { showKeypad = true }
+            }
+            if (state == SipCallBridge.State.CONNECTED) {
+                OutlinedButton(onClick = onRecord, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (recording) "Stop recording" else "Record call", color = if (recording) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                }
+                if (recording) Text("● RECORDING", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelLarge)
             }
         }
         if (state == SipCallBridge.State.INCOMING) {
