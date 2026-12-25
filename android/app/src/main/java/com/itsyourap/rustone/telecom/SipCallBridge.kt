@@ -73,7 +73,7 @@ object SipCallBridge {
             cfg.regConfig.registrarUri = "sip:${credentials.homeDomain};transport=tls"
             cfg.regConfig.timeoutSec = 3600L
             cfg.sipConfig.proxies.add("sip:${credentials.router}:5068;transport=tls;lr")
-            cfg.sipConfig.contactParams = ";+sip.instance=\\"<${credentials.instanceUuid}\\""
+            cfg.sipConfig.contactParams = ";+sip.instance=" + "\"" + "<${credentials.instanceUuid}>" + "\""
             cfg.sipConfig.authCreds.add(
                 AuthCredInfo("Digest", credentials.realm, credentials.username, 0, credentials.password)
             )
